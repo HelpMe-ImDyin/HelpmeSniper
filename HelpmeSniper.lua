@@ -112,7 +112,11 @@ local scanFails, scanOff = 0, false -- wheel price checks with no price at all i
 local AFTER_BUY_ASK = 100
 -- v0.7.13: 4 s (was 2). The race counter showed price-check finds win about twice as often as
 -- search finds (57% vs 29%, Nov 29), so fewer searches leave more turns for price checks.
-local RACE_SEARCH_EVERY = 4.0 -- while you keep pressing, one search gets through this often (seconds)
+-- v0.7.15: 15 s (was 4). While you keep pressing, a refresh search goes out only when a price
+-- answer shows the held listings are out of date (Q.needRefresh: an answer that disagrees with
+-- them, a false alarm, a lost buy), plus one every RACE_SEARCH_EVERY seconds. Dec 2 race log:
+-- answers came 0.66 s apart, and every refresh search took a whole turn (31% of turns that day).
+local RACE_SEARCH_EVERY = 15.0 -- while you keep pressing, a search with nothing new to show waits this long (seconds)
 -- Small state kept in one table (v0.7.11 fix): WoW's Lua lets a function use at most 60
 -- outside variables, and the event handler hit that limit, so the add-on failed to load.
 local Q = { MIN_SPOT = 3, quietUntil = 0, lastRequestAt = 0, staleRun = 0, staleGuardOff = false }
@@ -276,9 +280,17 @@ function HS.StatsText(s, label)
 		lines[#lines + 1] = ("Wheel price checks: %d sent, %d found your amount within your max (counted in tries above, %d won), %d over your max, %d got no price; each took %s.")
 			:format(s.scanTries, s.scanHits or 0, s.scanWon or 0, s.scanNo or 0, s.scanNone or 0, avg("scanQuote"))
 		if (s.scanSized or 0) > 0 then
-			lines[#lines + 1] = ("Cheap ones spotted from an over-max answer: %d times. The next check, sized to them: %d within your max (%d won), %d over.")
-				:format(s.scanSized, s.scanFollowHits or 0, s.scanFollowWon or 0, s.scanFollowNo or 0)
+			lines[#lines + 1] = ("Cheap ones spotted from an over-max answer: %d times. The next check, sized to them: %d within your max (%d won), %d over, %d false alarms (the normal price had just dropped; nothing cheap was there).")
+				:format(s.scanSized, s.scanFollowHits or 0, s.scanFollowWon or 0, s.scanFollowNo or 0, s.scanFalse or 0)
 		end
+	end
+	if (s.latWorldN or 0) + (s.queueBuyN or 0) + (s.dealLifeN or 0) > 0 then
+		local function ms(key)
+			local n = s[key .. "N"] or 0
+			return n > 0 and ("%d ms"):format(math.floor(s[key .. "Sum"] * 1000 / n + 0.5)) or "?"
+		end
+		lines[#lines + 1] = ("Since v0.7.15: your connection to the game server %s; the final buy waited %s in the game's queue; a deal a search showed lasted %s until a search no longer showed it.")
+			:format(ms("latWorld"), ms("queueBuy"), avg("dealLife"))
 	end
 	return lines
 end
@@ -662,11 +674,9 @@ local function Evaluate(itemID)
 	local dealAt = avail > 0 and ((prev and prev.avail > 0 and prev.dealAt) or GetTime()) or nil
 	results[itemID] = { avail = avail, total = total, cheapest = cheapest, listings = listings, under = under, time = GetTime(), typo = typoRef, max = max, dealAt = dealAt }
 	local relevant = db.mode ~= "focus" or itemID == focusID -- don't announce other items while on Focus
-	if avail > 0 and (not prev or prev.avail == 0) then
-		local units = 0
-		for _, u in ipairs(under) do units = units + u.qty end
-		HS.NoteBatch(itemID, units)
-	end
+	-- v0.7.15 timers: how long a deal a search showed lasted, and what a lost buy's rival took.
+	if avail == 0 and prev and (prev.avail or 0) > 0 and prev.dealAt then Timing("dealLife", GetTime() - prev.dealAt) end
+	HS.AfterLossLook(itemID, under)
 	if avail > 0 and (not prev or prev.avail == 0) and relevant then
 		PlayAlert()
 		if not pending then
@@ -751,28 +761,27 @@ function HS.IdleSince(now)
 	return math.floor((now - a) * 1000)
 end
 
--- v0.7.14: the first price check's size, learned per item: as many as the biggest cheap batch
--- among the last AUTO_KEEP seen (by a search, a "cheap ones spotted" answer, or a check that was
--- all cheap), between AUTO_MIN and AUTO_MAX. Simulated on Eli's real silk deals (Nov 29: mostly
--- 1 to 7, a few of 44 to 115), a check for 100 caught about 40% more cheap silk than 20, because
--- a check for 20 only took a slice of each big batch before a rival took the rest. In a market
--- of small batches only, 100 caught about a third LESS than 20. So it follows what it sees.
-local AUTO_KEEP, AUTO_MIN, AUTO_MAX = 15, 20, 100
-function HS.NoteBatch(id, n)
-	if not id or not n or n < 1 then return end
-	db.batchSizes = db.batchSizes or {}
-	local list = db.batchSizes[id] or {}
-	db.batchSizes[id] = list
-	table.insert(list, 1, math.floor(n))
-	while #list > AUTO_KEEP do table.remove(list) end
-end
+-- v0.7.15: the first price check's size, worked out live: the biggest check that still averages
+-- at or under your max if only LIVE_BATCH of it are cheap (at the usual deal price, from your
+-- buys) and the rest come from the normal listings above your max (from the last search). Up to
+-- AUTO_MAX. Silk on Dec 2 (deals 1s00, normal about 1s93, max 1s74): 100; with normal at 2s50,
+-- about 50. Grand Master review 29: in the race simulator a big first check won the most cheap
+-- silk and gold at both rival speeds; small checks win more orders but take only a slice of the
+-- big batches, which hold most of the cheap silk. Replaces v0.7.14's memory of batch sizes.
+local LIVE_BATCH, AUTO_MAX = 25, 100
 function HS.AutoAsk(id)
-	if db.wheelAuto == false then return db.wheelQty or AUTO_MIN end
-	local biggest = AUTO_MIN
-	for _, n in ipairs(db.batchSizes and db.batchSizes[id] or {}) do
-		if n > biggest then biggest = n end
+	if db.wheelAuto == false then return db.wheelQty or AUTO_MAX end
+	local cfg = id and db.items[id]
+	local max = cfg and MaxFor(cfg, id)
+	local lad = id and ladders[id]
+	if not max or not lad or lad.max ~= max or not lad.rows[1] then return AUTO_MAX end
+	local deal = HS.DealPriceGuess(db.history, id, max)
+	if deal >= max then return AUTO_MAX end
+	for n = AUTO_MAX, LIVE_BATCH + 1, -1 do
+		local rest = HS.LadderCost(lad, n - LIVE_BATCH)
+		if rest and LIVE_BATCH * deal + rest <= max * n then return n end
 	end
-	return math.min(AUTO_MAX, biggest)
+	return LIVE_BATCH
 end
 
 -- How many to ask for when about L cheap ones were worked out: all of them (v0.7.14; was three
@@ -831,6 +840,59 @@ function HS.SizeFromAnswer(lad, qty, total, max, guess)
 	return qty - 1
 end
 
+-- v0.7.15: a refresh search is due while you press: the held listings are known to be out of
+-- date (Q.needRefresh), or the slow timer ran out.
+function HS.RaceSearchDue(id, now)
+	return (id ~= nil and Q.needRefresh == id) or now - lastSend >= RACE_SEARCH_EVERY
+end
+
+-- v0.7.15: a price answer over your max (with nothing cheap spotted) that doesn't match the
+-- held listings means they're out of date: the next press sends a refresh search with its check.
+function HS.CheckLadder(id, qty, total, max)
+	local lad = ladders[id]
+	local normal = lad and lad.max == max and HS.LadderCost(lad, qty)
+	if not normal or math.abs(total - normal) > math.max(qty, math.floor(normal * 0.005)) then Q.needRefresh = id end
+end
+
+-- v0.7.15: a follow-up that came back clearly cheaper than the normal listings the add-on holds
+-- was a false alarm: a seller had undercut the normal price a little, the held listings were a
+-- few seconds old, and nothing cheap was there. Had a rival taken cheap ones, the follow-up
+-- would cost what the held listings say. Dec 2: 6 of 7 follow-up misses were this (each came
+-- back at the alarm's own price, below the old normal of about 2s08). Comparing with the held
+-- listings, not with the alarm's price, also works for a big first check, whose average is
+-- mostly normal-priced silk either way.
+function HS.FalseAlarm(p, total)
+	if not p.follow or p.qty <= 0 then return false end
+	local lad = ladders[p.itemID]
+	local normal = lad and lad.max == p.max and HS.LadderCost(lad, p.qty)
+	return normal ~= nil and total < normal - math.max(p.qty, math.floor(normal * 0.01))
+end
+
+-- v0.7.15: after a lost buy, remember what the listings looked like; the next search for that
+-- item logs what was left (race log kind "afterloss"): cheap ones gone or left, and whether the
+-- cheapest normal listing shrank too (a rival who checked blind takes some normal ones as well).
+function HS.LossLook(p)
+	local lad = ladders[p.itemID]
+	local top = lad and lad.rows[1]
+	Q.lossLook = { id = p.itemID, t = GetTime(), qty = p.qty, avg = p.avg, nPrice = top and top.price, nQty = top and top.qty }
+	Q.needRefresh = p.itemID
+end
+function HS.AfterLossLook(itemID, under)
+	local lk = Q.lossLook
+	if not lk or lk.id ~= itemID then return end
+	Q.lossLook = nil
+	local now = GetTime()
+	if now - lk.t > 15 then return end
+	local cheapNow, nNow = 0, 0
+	for _, u in ipairs(under) do cheapNow = cheapNow + u.qty end
+	local lad = ladders[itemID]
+	for _, row in ipairs(lad and lad.rows or {}) do
+		if row.price == lk.nPrice then nNow = row.qty end
+	end
+	RaceLogAdd({ time(), math.floor(now * 100) / 100, "afterloss", lk.qty or 0, cheapNow > 0 and "left" or "gone", lk.avg or 0,
+		("cheap %d; normal %d at %d before, %d now; %.1fs after"):format(cheapNow, lk.nQty or 0, lk.nPrice or 0, nNow, now - lk.t), -1 })
+end
+
 local function ScanFailed(why)
 	Stat("scanNone")
 	scanFails = scanFails + 1
@@ -868,7 +930,9 @@ local function ScanPress()
 	-- search answers first (refreshing the listings and the sizing ladder) and the price check
 	-- right after; before, the press was used up and presses did nothing until the search answered.
 	local searchAhead
-	if not followReady and nowP - lastSend >= RACE_SEARCH_EVERY and HS.RequestsInWindow(nowP) < SEARCH_BUDGET then
+	-- v0.7.15: a search the held listings are known to need may use the last few requests of the
+	-- minute too (up to REQUEST_BUDGET); the slow timer's leaves them for price checks.
+	if not followReady and HS.RaceSearchDue(id, nowP) and HS.RequestsInWindow(nowP) < (Q.needRefresh == id and REQUEST_BUDGET - 1 or SEARCH_BUDGET) then
 		searchAhead = true
 		HS.SendSearch(id, nowP, false, true)
 		Stat("raceSearch")
@@ -1052,7 +1116,7 @@ local function CanSend(now)
 	-- to the game's queue instead of waiting for the line to be free. (Never while a price
 	-- check or a buy is out: nothing is searched then.)
 	local racing = db.mode == "focus" and db.wheelCheck ~= false and not scanOff and now - lastPress < 1.0
-	if racing and not priorityID and now - lastSend < RACE_SEARCH_EVERY then return false end
+	if racing and not priorityID and not HS.RaceSearchDue(focusID, now) then return false end
 	if HS.RequestsInWindow(now) >= SEARCH_BUDGET then return false end -- leave room for price checks and buys
 	local interval = db.interval or MIN_INTERVAL
 	if not priorityID and ui.mouseOnAH then interval = math.max(interval, HOVER_INTERVAL) end -- leave the auction house room
@@ -1095,6 +1159,13 @@ end
 local function Tick()
 	if not db or not ahOpen then return end
 	local now = GetTime()
+	-- v0.7.15: your connection delay to the game's world server, every 15 s ("latWorld").
+	local netStats = rawget(_G, "GetNetStats")
+	if netStats and now - (Q.latAt or 0) > 15 then
+		Q.latAt = now
+		local _, _, _, world = netStats()
+		if world and world > 0 then Timing("latWorld", world / 1000) end
+	end
 	if LineReady() then
 		lineFreeSince = lineFreeSince or now
 	else
@@ -1182,6 +1253,7 @@ local function Tick()
 end
 
 function HS.SendSearch(id, now, priority, race)
+	if Q.needRefresh == id then Q.needRefresh = nil end
 	lastSend = now
 	lineFreeSince = nil
 	CountRequest(now)
@@ -2477,7 +2549,7 @@ local function BuildSettingsPanel(p)
 		db.wheelCheck = self:GetChecked() and true or false
 		if db.wheelCheck then scanFails, scanOff = 0, false end
 	end)
-	Tip(ui.wheelCheck, "On Focus, pressing Buy with no deal on screen asks the game what a batch costs\nright now (sized from the cheap batches seen lately, 20 to 100) and buys if they average\nat or under your max. After a buy, the next check asks for up to 100.\nFewer cheap ones: the answer shows about how many, and the next\npress asks for all of them. While you keep pressing, one search goes\nthrough every 4 seconds, alongside a price check.")
+	Tip(ui.wheelCheck, "On Focus, pressing Buy with no deal on screen asks the game what a batch costs\nright now (sized so it still averages under your max if about 25 are cheap) and buys if they average\nat or under your max. After a buy, the next check asks for up to 100.\nFewer cheap ones: the answer shows about how many, and the next\npress asks for all of them. While you keep pressing, a search goes along\nonly when the listings have changed, or every 15 seconds.")
 
 	local help = p:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
 	help:SetPoint("TOPLEFT", 2, -222)
@@ -2821,7 +2893,7 @@ The button shows what a click will do:
 - ]] .. H .. [[Whole batch:|r a click buys everything listed at or under your max in one go, up to your amount.
 - ]] .. H .. [[Keep buying:|r spam the button. After each buy, your next click buys more of what's left without waiting for a new search. Every buy is still price-checked first.
 - ]] .. H .. [[Fastest:|r bind Buy to your mouse wheel (Key Bindings, AddOns, Helpme Sniper). Every wheel notch is one press. Keep the mouse off the auction house window and off lists, or the wheel scrolls them instead.
-- ]] .. H .. [[Price checks (Focus):|r keep scrolling while you wait. With no deal on screen, each press asks the game what a batch costs right now: as many as the biggest cheap batch seen lately for that item, 20 to 100 (/hsnipe wheel 40 fixes it at 40, /hsnipe wheel auto goes back; never more than what's left of your amount) and buys them if they average at or under your max, without waiting for a search to spot the deal. After a buy, the next check asks for up to 100. If only some are cheap, the answer comes back over your max but cheaper than normal; the addon works out about how many cheap ones that means, and the next press asks for all of them. A big ask can include a few above your max, but every buy still averages at or under it. Over your max, nothing is bought. While you keep pressing, one search goes through every 4 seconds, sent together with that press's price check, so no press is wasted (it shows deals the price checks missed and keeps the sizing accurate). Turn it off in Settings or with /hsnipe wheel off.
+- ]] .. H .. [[Price checks (Focus):|r keep scrolling while you wait. With no deal on screen, each press asks the game what a batch costs right now: as many as still averages at or under your max if only about 25 of them are cheap, worked out from the normal price right now, up to 100 (/hsnipe wheel 40 fixes it at 40, /hsnipe wheel auto goes back; never more than what's left of your amount) and buys them if they average at or under your max, without waiting for a search to spot the deal. After a buy, the next check asks for up to 100. If only some are cheap, the answer comes back over your max but cheaper than normal; the addon works out about how many cheap ones that means, and the next press asks for all of them. A big ask can include a few above your max, but every buy still averages at or under it. Over your max, nothing is bought. While you keep pressing, a search goes along with a press's price check only when a price answer shows the listings have changed (or after a lost buy or a false alarm), plus one every 15 seconds; the rest of your turns all go to price checks. A follow-up that comes back at the same price as the alarm is a false alarm (the normal price just dropped): it says so and carries on. Turn it off in Settings or with /hsnipe wheel off.
 - ]] .. H .. [[Someone beat you?|r If the price comes back with the average over your max, it cancels and nothing is bought. A little higher than shown but still within your max is bought, so you don't lose the race over a few coppers.]] },
 
 	{ title = "Safety", text = H .. [[Safety|r
@@ -3401,6 +3473,14 @@ local function InitDB()
 		db.wheelAuto = (db.wheelQty == nil or db.wheelQty == 20)
 		db.wheelDefault0714 = true
 	end
+	-- v0.7.15: the live size (HS.AutoAsk) replaces v0.7.14's batch memory. A fixed 20 or 100 moves
+	-- to it once (100 at Dec 2 silk prices); any other size you chose stays. /hsnipe wheel 100
+	-- fixes it at 100 again.
+	if not db.wheelDefault0715 then
+		if db.wheelAuto == false and (db.wheelQty == 20 or db.wheelQty == 100) then db.wheelAuto = true end
+		db.wheelDefault0715 = true
+	end
+	db.batchSizes = nil
 	db.interval = math.min(MAX_INTERVAL, math.max(MIN_INTERVAL, db.interval))
 	HS.UpdateMode()
 end
@@ -3554,7 +3634,16 @@ ev:SetScript("OnEvent", function(_, event, ...)
 				Q.scanBatch = nil -- back to the starting size
 				local L = not pending.follow and HS.SizeFromAnswer(ladders[id], pending.qty, totalPrice, pending.max, HS.DealPriceGuess(db.history, id, pending.max))
 				if L and L < Q.MIN_SPOT then L = nil end
-				if pending.follow then
+				local falseAlarm = HS.FalseAlarm(pending, totalPrice)
+				if falseAlarm then
+					-- v0.7.15: nothing cheap was there; the normal price had just dropped. Forget the
+					-- held listings (no second alarm until a search refreshes them; the next press
+					-- sends that search with its check) and don't stop your presses.
+					Stat("scanFalse")
+					ladders[id] = nil
+					Q.needRefresh = id
+					SetStatus(("False alarm: the normal price just dropped to %s, nothing cheap was there. Keep pressing."):format(Money(math.floor(totalPrice / pending.qty))), 0.8, 0.8, 0.8)
+				elseif pending.follow then
 					-- Fewer cheap ones than worked out (someone got some, or the listings above
 					-- your max changed): look at the listings again, which refreshes both.
 					Stat("scanFollowNo")
@@ -3564,12 +3653,12 @@ ev:SetScript("OnEvent", function(_, event, ...)
 				elseif L then
 					Stat("scanSized")
 					scanFollow = { id = id, qty = HS.AskFor(L), t = GetTime(), origQty = pending.qty, origTotal = totalPrice }
-					HS.NoteBatch(id, L)
 					SetStatus(("Cheap ones spotted (about %d). Keep pressing: the next check asks for %d."):format(L, scanFollow.qty), 0.3, 1, 0.3)
 				else
 					SetStatus(("Price check: %s each, over your max %s. Keep pressing."):format(Money(math.floor(totalPrice / pending.qty)), Money(pending.max)), 0.8, 0.8, 0.8)
 				end
-				RaceLog((pending.follow and "miss") or (L and ("spot" .. scanFollow.qty)) or "over", math.floor(totalPrice / pending.qty))
+				if not pending.follow and not L then HS.CheckLadder(id, pending.qty, totalPrice, pending.max) end
+				RaceLog((falseAlarm and "false") or (pending.follow and "miss") or (L and ("spot" .. scanFollow.qty)) or "over", math.floor(totalPrice / pending.qty))
 				pending = nil
 				HS.Refresh()
 				return
@@ -3579,7 +3668,6 @@ ev:SetScript("OnEvent", function(_, event, ...)
 				Stat("tries")
 				Stat("scanHits")
 				if pending.follow then Stat("scanFollowHits") end
-				if not pending.follow and not pending.after then HS.NoteBatch(pending.itemID, pending.qty) end
 				PlayAlert()
 			end
 			if totalPrice <= cap and totalPrice <= Spendable() then
@@ -3628,7 +3716,9 @@ ev:SetScript("OnEvent", function(_, event, ...)
 		if pending and pending.tQueued then
 			-- Not timed when a refresh search went into the queue just ahead of this price check
 			-- (v0.7.13): the two queue messages can't be told apart.
-			if not pending.searchAhead then Timing("queue", GetTime() - pending.tQueued) end
+			-- v0.7.15: the final buy's wait is timed apart from the price checks' ("queueBuy").
+			if pending.stage == "buying" then Timing("queueBuy", GetTime() - pending.tQueued)
+			elseif not pending.searchAhead then Timing("queue", GetTime() - pending.tQueued) end
 			pending.tQueued = nil
 		end
 
@@ -3808,6 +3898,7 @@ ev:SetScript("OnEvent", function(_, event, ...)
 				if pending.stage == "buying" then
 					Stat("lostFinal")
 					RaceLog("lost", pending.avg)
+					HS.LossLook(pending)
 					Timing("buy", GetTime() - pending.t)
 					SetStatus("Someone else's buy landed first. Nothing bought. Searching again...", 1, 0.4, 0.4)
 				elseif pending.scan then
@@ -3837,6 +3928,7 @@ ev:SetScript("OnEvent", function(_, event, ...)
 		if pending and (pending.stage == "buying" or pending.stage == "waitline") then
 			Stat("lostFinal")
 			RaceLog("lost", pending.avg)
+			HS.LossLook(pending)
 			if pending.stage == "buying" then Timing("buy", GetTime() - pending.t) end
 			SetStatus("Purchase failed (someone else got it?). Nothing bought.", 1, 0.4, 0.4)
 			results[pending.itemID] = nil
@@ -3937,7 +4029,7 @@ SlashCmdList.HELPMESNIPER = function(msg)
 		if n and n >= 1 then db.wheelQty, db.wheelAuto = math.min(200, math.floor(n)), false end
 		if a == "auto" then db.wheelAuto = true end
 		local size = db.wheelAuto == false and ("%d (fixed)"):format(db.wheelQty or 20)
-			or ("%d right now (sized from the cheap batches seen lately, 20 to 100)"):format(focusID and HS.AutoAsk(focusID) or 20)
+			or ("%d right now (worked out from the normal price: still at or under your max if only about 25 are cheap; up to 100)"):format(focusID and HS.AutoAsk(focusID) or 100)
 		Print(("Wheel price checks (Focus) are %s; the first check asks for %s. /hsnipe wheel on, off, auto, or a number to fix the size."):format(db.wheelCheck == false and "off" or "on", size))
 		HS.Refresh()
 	else
