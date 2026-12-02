@@ -34,7 +34,8 @@ local DEFAULTS = {
 	locked = false, -- drag the window anywhere; tick "Lock window position" in Settings to pin it
 	autoBuy = true, -- buy as soon as the price comes back (one-press buying)
 	wheelCheck = true, -- Focus: a press with no deal on screen asks the game for the price directly
-	wheelQty = 20, -- how many the first price check asks for (after a buy: the rest of your amount)
+	wheelAuto = true, -- v0.7.14: the first price check sizes itself from the cheap batches seen lately (HS.AutoAsk)
+	wheelQty = 20, -- the first price check's size when you fix one (/hsnipe wheel 40); after a buy: up to AFTER_BUY_ASK
 	countdown = true, -- Focus: quantity is a hard total (untick to buy up to the quantity on every click)
 	resetMinutes = 5, -- Focus count down starts over after this many minutes without buying that item
 	reserve = 5000, -- keep 50s
@@ -102,8 +103,9 @@ local sellUntil, othersUntil = 0, 0 -- searching pauses until these times (you'r
 local lineFreeSince -- when the auction house line last became free (nil while it's busy)
 local lastPress = 0 -- when the buy key / wheel was last pressed (searches pause while you keep pressing)
 local scanFails, scanOff = 0, false -- wheel price checks with no price at all in a row; off for this visit
--- Price check sizes (v0.7.10): the first check asks for 20 (db.wheelQty). After a price-check
--- buy, the next asks for up to AFTER_BUY_ASK (Q.scanBatch). Back to 20 after a check with
+-- Price check sizes (v0.7.10): the first check asks for HS.AutoAsk (v0.7.14; or db.wheelQty when
+-- you fixed a size). After a price-check buy, the next asks for up to AFTER_BUY_ASK
+-- (Q.scanBatch). Back to the first size after a check with
 -- nothing cheap in it, a lost race, a different item, or 10 seconds without a buy.
 -- (v0.7.9 asked for the rest of your amount: with 1000 set, about 880, which was never all
 -- cheap and too big to spot a normal cheap batch inside.)
@@ -660,6 +662,11 @@ local function Evaluate(itemID)
 	local dealAt = avail > 0 and ((prev and prev.avail > 0 and prev.dealAt) or GetTime()) or nil
 	results[itemID] = { avail = avail, total = total, cheapest = cheapest, listings = listings, under = under, time = GetTime(), typo = typoRef, max = max, dealAt = dealAt }
 	local relevant = db.mode ~= "focus" or itemID == focusID -- don't announce other items while on Focus
+	if avail > 0 and (not prev or prev.avail == 0) then
+		local units = 0
+		for _, u in ipairs(under) do units = units + u.qty end
+		HS.NoteBatch(itemID, units)
+	end
 	if avail > 0 and (not prev or prev.avail == 0) and relevant then
 		PlayAlert()
 		if not pending then
@@ -744,11 +751,36 @@ function HS.IdleSince(now)
 	return math.floor((now - a) * 1000)
 end
 
--- How many to ask for when about L cheap ones were worked out: about three quarters. A rival
--- grabbing a few first then doesn't push your price up and spoil the buy, and it doesn't pull
--- in silk above your max; the rest is picked up by the re-read after the buy.
+-- v0.7.14: the first price check's size, learned per item: as many as the biggest cheap batch
+-- among the last AUTO_KEEP seen (by a search, a "cheap ones spotted" answer, or a check that was
+-- all cheap), between AUTO_MIN and AUTO_MAX. Simulated on Eli's real silk deals (Nov 29: mostly
+-- 1 to 7, a few of 44 to 115), a check for 100 caught about 40% more cheap silk than 20, because
+-- a check for 20 only took a slice of each big batch before a rival took the rest. In a market
+-- of small batches only, 100 caught about a third LESS than 20. So it follows what it sees.
+local AUTO_KEEP, AUTO_MIN, AUTO_MAX = 15, 20, 100
+function HS.NoteBatch(id, n)
+	if not id or not n or n < 1 then return end
+	db.batchSizes = db.batchSizes or {}
+	local list = db.batchSizes[id] or {}
+	db.batchSizes[id] = list
+	table.insert(list, 1, math.floor(n))
+	while #list > AUTO_KEEP do table.remove(list) end
+end
+function HS.AutoAsk(id)
+	if db.wheelAuto == false then return db.wheelQty or AUTO_MIN end
+	local biggest = AUTO_MIN
+	for _, n in ipairs(db.batchSizes and db.batchSizes[id] or {}) do
+		if n > biggest then biggest = n end
+	end
+	return math.min(AUTO_MAX, biggest)
+end
+
+-- How many to ask for when about L cheap ones were worked out: all of them (v0.7.14; was three
+-- quarters). The buy still has to average at or under your max, so if a rival took a few first
+-- the worst case is one press with nothing bought. Simulated on Eli's real silk deals, asking
+-- for all of them caught more cheap silk, most of all against fast rivals.
 function HS.AskFor(L)
-	return math.max(1, math.floor(L * 3 / 4))
+	return math.max(1, L)
 end
 
 -- Cost of the cheapest k units on a normal-cost list, or nil if it doesn't have k.
@@ -857,14 +889,14 @@ local function ScanPress()
 		return true
 	end
 	-- How many to ask for: the number the last answer showed (scanFollow), else the rest of
-	-- your amount right after a buy (Q.scanBatch), else 20 (db.wheelQty). A batch of 20 or more
+	-- your amount right after a buy (Q.scanBatch), else HS.AutoAsk. A batch that size or bigger
 	-- is bought in one go; a smaller one shows up as a cheaper-than-normal answer, and the
 	-- next press asks for just that many.
 	if Q.scanBatchID ~= id or GetTime() - (Q.scanBatchAt or 0) > 10 then Q.scanBatch = nil end
 	local sf = scanFollow and scanFollow.id == id and GetTime() - scanFollow.t < 3 and scanFollow or nil
 	local follow = sf and sf.qty
 	scanFollow = nil
-	local want = follow or Q.scanBatch or db.wheelQty or 20
+	local want = follow or Q.scanBatch or HS.AutoAsk(id)
 	if not follow and Q.scanBatch then
 		-- No more than the normal-cost list covers (so a cheaper-than-normal answer can still
 		-- be worked out).
@@ -1678,6 +1710,9 @@ end
 function HS.FullScanStep(now, selling)
 	if full.stage == "ask" then
 		if selling or now < full.t or not LineFree(now) or Target() then return false end
+		-- v0.7.14: not while you're racing on Focus (pressed in the last 30 s): the copy is a big
+		-- download that could land in the middle of a race. It goes once you stop pressing.
+		if db.mode == "focus" and now - lastPress < 30 then return false end
 		if not pcall(C_AuctionHouse.ReplicateItems) then
 			FailScan(true)
 			return false
@@ -2442,7 +2477,7 @@ local function BuildSettingsPanel(p)
 		db.wheelCheck = self:GetChecked() and true or false
 		if db.wheelCheck then scanFails, scanOff = 0, false end
 	end)
-	Tip(ui.wheelCheck, "On Focus, pressing Buy with no deal on screen asks the game what 20\n(/hsnipe wheel 40 for 40) cost right now and buys them if they average\nat or under your max. After a buy, the next check asks for up to 100.\nFewer cheap ones: the answer shows about how many, and the next\npress asks for most of them. While you keep pressing, one search goes\nthrough every 4 seconds, alongside a price check.")
+	Tip(ui.wheelCheck, "On Focus, pressing Buy with no deal on screen asks the game what a batch costs\nright now (sized from the cheap batches seen lately, 20 to 100) and buys if they average\nat or under your max. After a buy, the next check asks for up to 100.\nFewer cheap ones: the answer shows about how many, and the next\npress asks for all of them. While you keep pressing, one search goes\nthrough every 4 seconds, alongside a price check.")
 
 	local help = p:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
 	help:SetPoint("TOPLEFT", 2, -222)
@@ -2786,7 +2821,7 @@ The button shows what a click will do:
 - ]] .. H .. [[Whole batch:|r a click buys everything listed at or under your max in one go, up to your amount.
 - ]] .. H .. [[Keep buying:|r spam the button. After each buy, your next click buys more of what's left without waiting for a new search. Every buy is still price-checked first.
 - ]] .. H .. [[Fastest:|r bind Buy to your mouse wheel (Key Bindings, AddOns, Helpme Sniper). Every wheel notch is one press. Keep the mouse off the auction house window and off lists, or the wheel scrolls them instead.
-- ]] .. H .. [[Price checks (Focus):|r keep scrolling while you wait. With no deal on screen, each press asks the game what 20 cost right now (one stack; /hsnipe wheel 40 for 40, never more than what's left of your amount) and buys them if they average at or under your max, without waiting for a search to spot the deal. After a buy, the next check asks for up to 100. If only some are cheap, the answer comes back over your max but cheaper than normal; the addon works out about how many cheap ones that means, and the next press asks for about three quarters of them (so a rival grabbing a few doesn't spoil your buy); the press after picks up the rest. Over your max, nothing is bought. While you keep pressing, one search goes through every 4 seconds, sent together with that press's price check, so no press is wasted (it shows deals the price checks missed and keeps the sizing accurate). Turn it off in Settings or with /hsnipe wheel off.
+- ]] .. H .. [[Price checks (Focus):|r keep scrolling while you wait. With no deal on screen, each press asks the game what a batch costs right now: as many as the biggest cheap batch seen lately for that item, 20 to 100 (/hsnipe wheel 40 fixes it at 40, /hsnipe wheel auto goes back; never more than what's left of your amount) and buys them if they average at or under your max, without waiting for a search to spot the deal. After a buy, the next check asks for up to 100. If only some are cheap, the answer comes back over your max but cheaper than normal; the addon works out about how many cheap ones that means, and the next press asks for all of them. A big ask can include a few above your max, but every buy still averages at or under it. Over your max, nothing is bought. While you keep pressing, one search goes through every 4 seconds, sent together with that press's price check, so no press is wasted (it shows deals the price checks missed and keeps the sizing accurate). Turn it off in Settings or with /hsnipe wheel off.
 - ]] .. H .. [[Someone beat you?|r If the price comes back with the average over your max, it cancels and nothing is bought. A little higher than shown but still within your max is bought, so you don't lose the race over a few coppers.]] },
 
 	{ title = "Safety", text = H .. [[Safety|r
@@ -3360,6 +3395,12 @@ local function InitDB()
 		db.wheelDefault079 = true
 	end
 	db.wheelDefault078 = nil
+	-- v0.7.14: the first price check sizes itself (HS.AutoAsk). Anyone on the old default 20 moves
+	-- to that, once; a size you picked yourself stays fixed. /hsnipe wheel 20 fixes it at 20 again.
+	if not db.wheelDefault0714 then
+		db.wheelAuto = (db.wheelQty == nil or db.wheelQty == 20)
+		db.wheelDefault0714 = true
+	end
 	db.interval = math.min(MAX_INTERVAL, math.max(MIN_INTERVAL, db.interval))
 	HS.UpdateMode()
 end
@@ -3523,6 +3564,7 @@ ev:SetScript("OnEvent", function(_, event, ...)
 				elseif L then
 					Stat("scanSized")
 					scanFollow = { id = id, qty = HS.AskFor(L), t = GetTime(), origQty = pending.qty, origTotal = totalPrice }
+					HS.NoteBatch(id, L)
 					SetStatus(("Cheap ones spotted (about %d). Keep pressing: the next check asks for %d."):format(L, scanFollow.qty), 0.3, 1, 0.3)
 				else
 					SetStatus(("Price check: %s each, over your max %s. Keep pressing."):format(Money(math.floor(totalPrice / pending.qty)), Money(pending.max)), 0.8, 0.8, 0.8)
@@ -3537,6 +3579,7 @@ ev:SetScript("OnEvent", function(_, event, ...)
 				Stat("tries")
 				Stat("scanHits")
 				if pending.follow then Stat("scanFollowHits") end
+				if not pending.follow and not pending.after then HS.NoteBatch(pending.itemID, pending.qty) end
 				PlayAlert()
 			end
 			if totalPrice <= cap and totalPrice <= Spendable() then
@@ -3891,8 +3934,11 @@ SlashCmdList.HELPMESNIPER = function(msg)
 		local n = tonumber(a)
 		if a == "on" or a == "off" then db.wheelCheck = (a == "on") end
 		if a == "on" then scanFails, scanOff = 0, false end
-		if n and n >= 1 then db.wheelQty = math.min(200, math.floor(n)) end
-		Print(("Wheel price checks (Focus) are %s; the first check asks for %d. /hsnipe wheel on, off, or a number to change."):format(db.wheelCheck == false and "off" or "on", db.wheelQty or 20))
+		if n and n >= 1 then db.wheelQty, db.wheelAuto = math.min(200, math.floor(n)), false end
+		if a == "auto" then db.wheelAuto = true end
+		local size = db.wheelAuto == false and ("%d (fixed)"):format(db.wheelQty or 20)
+			or ("%d right now (sized from the cheap batches seen lately, 20 to 100)"):format(focusID and HS.AutoAsk(focusID) or 20)
+		Print(("Wheel price checks (Focus) are %s; the first check asks for %s. /hsnipe wheel on, off, auto, or a number to fix the size."):format(db.wheelCheck == false and "off" or "on", size))
 		HS.Refresh()
 	else
 		Print("open the auction house and use the window. Commands: /hsnipe add, remove, list, start, stop, show, stats (stats reset starts the race counter over), wheel on/off")
