@@ -113,9 +113,17 @@ local AFTER_BUY_ASK = 100
 -- v0.7.13: 4 s (was 2). The race counter showed price-check finds win about twice as often as
 -- search finds (57% vs 29%, Nov 29), so fewer searches leave more turns for price checks.
 -- v0.7.15: 15 s (was 4). While you keep pressing, a refresh search goes out only when a price
--- answer shows the held listings are out of date (Q.needRefresh: an answer that disagrees with
--- them, a false alarm, a lost buy), plus one every RACE_SEARCH_EVERY seconds. Dec 2 race log:
--- answers came 0.66 s apart, and every refresh search took a whole turn (31% of turns that day).
+-- answer shows the held listings are out of date (Q.needRefresh: a false alarm, a lost buy),
+-- plus one every RACE_SEARCH_EVERY seconds. Dec 2 race log: answers came 0.66 s apart, and
+-- every refresh search took a whole turn (31% of turns that day).
+-- v0.7.16: refresh searches never go out with a press, only from Tick when the game's line is
+-- ready (HS.RaceSearchOK). Dec 2, v0.7.15: 88 refresh searches went out with a press's price
+-- check while the line was busy; the game kept the newer request (the price check) and threw the
+-- waiting search away: 90 of 92 drops that evening (v0.7.14: 76 of 78). So the listings never
+-- refreshed, and every press sent another search into the same drop.
+-- A needed refresh (or the 15-second one) that finds no ready moment in NEED_REFRESH_WAIT seconds becomes a look-again
+-- search (priorityID), which holds presses back until it answers, so nothing can replace it.
+local NEED_REFRESH_WAIT = 2.0
 local RACE_SEARCH_EVERY = 15.0 -- while you keep pressing, a search with nothing new to show waits this long (seconds)
 -- Small state kept in one table (v0.7.11 fix): WoW's Lua lets a function use at most 60
 -- outside variables, and the event handler hit that limit, so the add-on failed to load.
@@ -846,12 +854,20 @@ function HS.RaceSearchDue(id, now)
 	return (id ~= nil and Q.needRefresh == id) or now - lastSend >= RACE_SEARCH_EVERY
 end
 
--- v0.7.15: a price answer over your max (with nothing cheap spotted) that doesn't match the
--- held listings means they're out of date: the next press sends a refresh search with its check.
-function HS.CheckLadder(id, qty, total, max)
-	local lad = ladders[id]
-	local normal = lad and lad.max == max and HS.LadderCost(lad, qty)
-	if not normal or math.abs(total - normal) > math.max(qty, math.floor(normal * 0.005)) then Q.needRefresh = id end
+-- v0.7.16: the held listings are known to be out of date (a false alarm, a lost buy): Tick sends
+-- a refresh search at the next ready moment. (v0.7.15 also asked for one whenever an over-max
+-- answer differed a little from the held listings; the normal price moves a few copper all the
+-- time, so that was nearly every press: removed.)
+function HS.NeedRefresh(id)
+	if Q.needRefresh ~= id then Q.needRefreshAt = GetTime() end
+	Q.needRefresh = id
+end
+
+-- v0.7.16: while you press, a refresh search goes out only when the game's line is ready, so it
+-- goes straight out and can't sit in the queue where your next price check would replace it.
+-- A look-again search (priorityID) may queue: presses wait for its answer.
+function HS.RaceSearchOK(lineReady)
+	return priorityID ~= nil or lineReady
 end
 
 -- v0.7.15: a follow-up that came back clearly cheaper than the normal listings the add-on holds
@@ -875,7 +891,7 @@ function HS.LossLook(p)
 	local lad = ladders[p.itemID]
 	local top = lad and lad.rows[1]
 	Q.lossLook = { id = p.itemID, t = GetTime(), qty = p.qty, avg = p.avg, nPrice = top and top.price, nQty = top and top.qty }
-	Q.needRefresh = p.itemID
+	HS.NeedRefresh(p.itemID)
 end
 function HS.AfterLossLook(itemID, under)
 	local lk = Q.lossLook
@@ -919,25 +935,11 @@ local function ScanPress()
 		SetStatus("Refreshing the listings...", 0.8, 0.8, 0.8)
 		return true
 	end
-	-- A search is due (one every RACE_SEARCH_EVERY seconds while you press): send it from this
-	-- press. While you spam, the next price check goes out the moment the last one answers,
-	-- so the regular search timer almost never finds a gap (v0.7.9: "updated" kept counting
-	-- up the whole time you pressed).
-	-- Not when a sized follow-up is lined up: it goes first.
-	local nowP = GetTime()
-	local followReady = scanFollow and scanFollow.id == id and nowP - scanFollow.t < 3
-	-- v0.7.13: the same press then sends its price check too. The game queues the two, so the
-	-- search answers first (refreshing the listings and the sizing ladder) and the price check
-	-- right after; before, the press was used up and presses did nothing until the search answered.
-	local searchAhead
-	-- v0.7.15: a search the held listings are known to need may use the last few requests of the
-	-- minute too (up to REQUEST_BUDGET); the slow timer's leaves them for price checks.
-	if not followReady and HS.RaceSearchDue(id, nowP) and HS.RequestsInWindow(nowP) < (Q.needRefresh == id and REQUEST_BUDGET - 1 or SEARCH_BUDGET) then
-		searchAhead = true
-		HS.SendSearch(id, nowP, false, true)
-		Stat("raceSearch")
-		RaceLogAdd({ time(), math.floor(nowP * 100) / 100, "refresh", 0, "sent", 0, "", HS.IdleSince(nowP) or -1 })
-	end
+	-- v0.7.16: a press sends only its price check. Refresh searches go from Tick when the line is
+	-- ready (see NEED_REFRESH_WAIT). v0.7.13 to v0.7.15 sent one with the press, and the game threw
+	-- the search away almost every time (the price check replaced it in the queue).
+	-- Counted: was the line ready at this press? (tells how often Tick can find a ready moment)
+	if LineReady() then Stat("pressLineReady") end
 	local max = MaxFor(cfg, id)
 	if not max then return false end
 	local r = results[id]
@@ -982,7 +984,7 @@ local function ScanPress()
 		itemID = id, qty = qty, expected = max * qty, max = max, stage = "quoting", t = now, tStart = now,
 		moneyAtStart = Money_Now(), cfg = cfg, scan = true, follow = follow and true or nil,
 		origQty = sf and sf.origQty, origTotal = sf and sf.origTotal,
-		after = (not follow and Q.scanBatch) and true or nil, gold = GetMoney(), idle = HS.IdleSince(now), searchAhead = searchAhead,
+		after = (not follow and Q.scanBatch) and true or nil, gold = GetMoney(), idle = HS.IdleSince(now),
 	}
 	lineFreeSince = nil
 	CountRequest(now)
@@ -1117,13 +1119,14 @@ local function CanSend(now)
 	-- check or a buy is out: nothing is searched then.)
 	local racing = db.mode == "focus" and db.wheelCheck ~= false and not scanOff and now - lastPress < 1.0
 	if racing and not priorityID and not HS.RaceSearchDue(focusID, now) then return false end
-	if HS.RequestsInWindow(now) >= SEARCH_BUDGET then return false end -- leave room for price checks and buys
+	-- leave room for price checks and buys (a needed refresh may use the last few, v0.7.15)
+	if HS.RequestsInWindow(now) >= ((racing and Q.needRefresh == focusID) and REQUEST_BUDGET - 1 or SEARCH_BUDGET) then return false end
 	local interval = db.interval or MIN_INTERVAL
 	if not priorityID and ui.mouseOnAH then interval = math.max(interval, HOVER_INTERVAL) end -- leave the auction house room
 	if not priorityID and Target() then interval = math.max(interval, DEAL_INTERVAL) end -- keep the line free for your press
 	if now - lastSend < interval then return false end
 	if awaiting and now - awaiting.t < 3 then return false end -- wait for the last answer (max 3s)
-	if racing then return true end
+	if racing then return HS.RaceSearchOK(LineReady()) end
 	return LineFree(now)
 end
 
@@ -1245,11 +1248,22 @@ local function Tick()
 	if full and HS.FullScanStep(now, rawPause) then return end
 	if pause then return end -- shopping list: you're selling, or someone else is using the line
 	if not scanning and not priorityID then return end
+	local racing = db.mode == "focus" and db.wheelCheck ~= false and not scanOff and now - lastPress < 1.0
+	-- the slow timer's search counts as needed too, so it can't wait forever for a ready moment
+	if racing and focusID and not Q.needRefresh and now - lastSend >= RACE_SEARCH_EVERY then HS.NeedRefresh(focusID) end
+	if racing and Q.needRefresh and Q.needRefresh == focusID and not priorityID and now - (Q.needRefreshAt or now) > NEED_REFRESH_WAIT then
+		priorityID = Q.needRefresh -- no ready moment came: look again, holding presses for its answer
+		Stat("refreshForced")
+	end
 	if not CanSend(now) then return end
 	local lookAgain = priorityID ~= nil
 	local id = NextItem()
 	if not id then return end
-	HS.SendSearch(id, now, lookAgain)
+	if racing then
+		Stat("raceSearch")
+		RaceLogAdd({ time(), math.floor(now * 100) / 100, "refresh", 0, "sent", 0, lookAgain and "lookagain" or "ready", HS.IdleSince(now) or -1 })
+	end
+	HS.SendSearch(id, now, lookAgain, racing or nil)
 end
 
 function HS.SendSearch(id, now, priority, race)
@@ -2549,7 +2563,7 @@ local function BuildSettingsPanel(p)
 		db.wheelCheck = self:GetChecked() and true or false
 		if db.wheelCheck then scanFails, scanOff = 0, false end
 	end)
-	Tip(ui.wheelCheck, "On Focus, pressing Buy with no deal on screen asks the game what a batch costs\nright now (sized so it still averages under your max if about 25 are cheap) and buys if they average\nat or under your max. After a buy, the next check asks for up to 100.\nFewer cheap ones: the answer shows about how many, and the next\npress asks for all of them. While you keep pressing, a search goes along\nonly when the listings have changed, or every 15 seconds.")
+	Tip(ui.wheelCheck, "On Focus, pressing Buy with no deal on screen asks the game what a batch costs\nright now (sized so it still averages under your max if about 25 are cheap) and buys if they average\nat or under your max. After a buy, the next check asks for up to 100.\nFewer cheap ones: the answer shows about how many, and the next\npress asks for all of them. Searches go out on their own in quiet\nmoments, never with a press: after a lost buy or false alarm, or every 15 seconds.")
 
 	local help = p:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
 	help:SetPoint("TOPLEFT", 2, -222)
@@ -2893,7 +2907,7 @@ The button shows what a click will do:
 - ]] .. H .. [[Whole batch:|r a click buys everything listed at or under your max in one go, up to your amount.
 - ]] .. H .. [[Keep buying:|r spam the button. After each buy, your next click buys more of what's left without waiting for a new search. Every buy is still price-checked first.
 - ]] .. H .. [[Fastest:|r bind Buy to your mouse wheel (Key Bindings, AddOns, Helpme Sniper). Every wheel notch is one press. Keep the mouse off the auction house window and off lists, or the wheel scrolls them instead.
-- ]] .. H .. [[Price checks (Focus):|r keep scrolling while you wait. With no deal on screen, each press asks the game what a batch costs right now: as many as still averages at or under your max if only about 25 of them are cheap, worked out from the normal price right now, up to 100 (/hsnipe wheel 40 fixes it at 40, /hsnipe wheel auto goes back; never more than what's left of your amount) and buys them if they average at or under your max, without waiting for a search to spot the deal. After a buy, the next check asks for up to 100. If only some are cheap, the answer comes back over your max but cheaper than normal; the addon works out about how many cheap ones that means, and the next press asks for all of them. A big ask can include a few above your max, but every buy still averages at or under it. Over your max, nothing is bought. While you keep pressing, a search goes along with a press's price check only when a price answer shows the listings have changed (or after a lost buy or a false alarm), plus one every 15 seconds; the rest of your turns all go to price checks. A follow-up that comes back at the same price as the alarm is a false alarm (the normal price just dropped): it says so and carries on. Turn it off in Settings or with /hsnipe wheel off.
+- ]] .. H .. [[Price checks (Focus):|r keep scrolling while you wait. With no deal on screen, each press asks the game what a batch costs right now: as many as still averages at or under your max if only about 25 of them are cheap, worked out from the normal price right now, up to 100 (/hsnipe wheel 40 fixes it at 40, /hsnipe wheel auto goes back; never more than what's left of your amount) and buys them if they average at or under your max, without waiting for a search to spot the deal. After a buy, the next check asks for up to 100. If only some are cheap, the answer comes back over your max but cheaper than normal; the addon works out about how many cheap ones that means, and the next press asks for all of them. A big ask can include a few above your max, but every buy still averages at or under it. Over your max, nothing is bought. Every press sends only its price check. While you keep pressing, a search goes out on its own in a quiet moment, never with a press (the game throws away a search that waits in its queue when your next check arrives): after a lost buy or a false alarm, plus one every 15 seconds. If no quiet moment comes within 2 seconds, presses wait for that one search. A follow-up that comes back at the same price as the alarm is a false alarm (the normal price just dropped): it says so and carries on. Turn it off in Settings or with /hsnipe wheel off.
 - ]] .. H .. [[Someone beat you?|r If the price comes back with the average over your max, it cancels and nothing is bought. A little higher than shown but still within your max is bought, so you don't lose the race over a few coppers.]] },
 
 	{ title = "Safety", text = H .. [[Safety|r
@@ -3637,11 +3651,11 @@ ev:SetScript("OnEvent", function(_, event, ...)
 				local falseAlarm = HS.FalseAlarm(pending, totalPrice)
 				if falseAlarm then
 					-- v0.7.15: nothing cheap was there; the normal price had just dropped. Forget the
-					-- held listings (no second alarm until a search refreshes them; the next press
-					-- sends that search with its check) and don't stop your presses.
+					-- held listings (no second alarm until a search refreshes them; v0.7.16: Tick sends
+					-- that search at the next ready moment) and don't stop your presses.
 					Stat("scanFalse")
 					ladders[id] = nil
-					Q.needRefresh = id
+					HS.NeedRefresh(id)
 					SetStatus(("False alarm: the normal price just dropped to %s, nothing cheap was there. Keep pressing."):format(Money(math.floor(totalPrice / pending.qty))), 0.8, 0.8, 0.8)
 				elseif pending.follow then
 					-- Fewer cheap ones than worked out (someone got some, or the listings above
@@ -3657,7 +3671,6 @@ ev:SetScript("OnEvent", function(_, event, ...)
 				else
 					SetStatus(("Price check: %s each, over your max %s. Keep pressing."):format(Money(math.floor(totalPrice / pending.qty)), Money(pending.max)), 0.8, 0.8, 0.8)
 				end
-				if not pending.follow and not L then HS.CheckLadder(id, pending.qty, totalPrice, pending.max) end
 				RaceLog((falseAlarm and "false") or (pending.follow and "miss") or (L and ("spot" .. scanFollow.qty)) or "over", math.floor(totalPrice / pending.qty))
 				pending = nil
 				HS.Refresh()
@@ -3714,11 +3727,10 @@ ev:SetScript("OnEvent", function(_, event, ...)
 
 	elseif event == "AUCTION_HOUSE_THROTTLED_MESSAGE_SENT" then
 		if pending and pending.tQueued then
-			-- Not timed when a refresh search went into the queue just ahead of this price check
-			-- (v0.7.13): the two queue messages can't be told apart.
 			-- v0.7.15: the final buy's wait is timed apart from the price checks' ("queueBuy").
+			-- (v0.7.16: no search goes out with a press any more, so every check's wait is timed.)
 			if pending.stage == "buying" then Timing("queueBuy", GetTime() - pending.tQueued)
-			elseif not pending.searchAhead then Timing("queue", GetTime() - pending.tQueued) end
+			else Timing("queue", GetTime() - pending.tQueued) end
 			pending.tQueued = nil
 		end
 
